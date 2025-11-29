@@ -1,0 +1,426 @@
+studybuddy/
+├─ client/
+│  ├─ index.html
+│  ├─ style.css
+│  ├─ logo.svg
+│  ├─ app.js
+│  ├─ pages/
+│  │  ├─ upload.html
+│  │  ├─ glosor.html
+│  │  ├─ ai_chat.html
+│  │  └─ planner.html
+│  └─ games/
+│     └─ studyCafe.html
+├─ server/
+│  ├─ server.js
+│  └─ package.json
+├─ python/
+│  ├─ ai_service.py
+│  ├─ glosor_service.py
+│  ├─ chat_service.py
+│  ├─ game_question_generator.py
+│  └─ podcast_service.py
+├─ README.md
+└─ .gitignore{
+  "name": "studybuddy-server",
+  "version": "1.0.0",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "multer": "^1.4.5-lts.1",
+    "cors": "^2.8.5",
+    "form-data": "^4.0.0",
+    "node-fetch": "^3.4.0",
+    "dotenv": "^16.0.3"
+  }
+/ server/server.js
+import express from "express";
+import path from "path";
+import multer from "multer";
+import fs from "fs";
+import { fileURLToPath } from "url";
+import cors from "cors";
+import fetch from "node-fetch";
+import FormData from "form-data";
+import dotenv from "dotenv";
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '50mb' }));
+app.use('/', express.static(path.join(__dirname, '..', 'client')));
+
+// multer memory storage for images
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
+
+// Helper to forward to python service
+async function forwardToPython(route, form) {
+  const pythonUrl = process.env.PYTHON_URL || 'http://localhost:5000';;
+  const res = await fetch(`${pythonUrl}${route}`, {
+    method: 'POST',
+    body: form,
+    headers: form.getHeaders ? form.getHeaders() : {}
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Python service error ${res.status}: ${txt}`);
+  }
+  return res.json();
+}
+
+// /api/process - handle images/text and task
+app.post('/api/process', upload.array('images', 500), async (req, res) => {
+  try {
+    // build form-data to python
+    const form = new FormData();
+    form.append('task', req.body.task || 'all');
+    form.append('level', req.body.level || 'medium');
+    if (req.body.text) form.append('text', req.body.text);
+
+    // include images as files
+    (req.files || []).forEach((f, i) => {
+      form.append('images', f.buffer, { filename: f.originalname });
+    });
+
+    const data = await forwardToPython('/api/process', form);
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// /api/glosor
+app.post('/api/glosor', express.json(), async (req, res) => {
+  try {
+    const form = new FormData();
+    form.append('text', req.body.text || '');
+    form.append('lang', req.body.lang || 'de');
+    const data = await forwardToPython('/api/glosor', form);
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// /api/chat
+app.post('/api/chat', express.json(), async (req, res) => {
+  try {
+    const form = new FormData();
+    form.append('q', req.body.q || '');
+    const data = await forwardToPython('/api/chat', form);
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// /api/game/generate
+app.post('/api/game/generate', express.json(), async (req, res) => {
+  try {
+    const form = new FormData();
+    form.append('text', req.body.text || '');
+    form.append('qnum', req.body.qnum || '10');
+    form.append('diff', req.body.diff || 'medium');
+    const data = await forwardToPython('/api/game/generate', form);
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// /api/podcast -> generate audio file (python will return base64 mp3)
+app.post('/api/podcast', express.json(), async (req, res) => {
+  try {
+    const form = new FormData();
+    form.append('text', req.body.text || '');
+    form.append('voice', req.body.voice || 'alloy');
+    form.append('style', req.body.style || 'conversational');
+    const data = await forwardToPython('/api/podcast', form);
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`StudyBuddy server listening on http://localhost:${PORT}`));
+# python/ai_service.py
+from flask import Flask, request, jsonify
+import os, json, tempfile, base64, textwrap
+from PIL import Image
+import openai
+
+app = Flask(__name__)
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+# OCR using pytesseract if installed:
+try:
+    import pytesseract
+    TESSERACT_OK = True
+except Exception:
+    pytesseract = None
+    TESSERACT_OK = False
+
+def ocr_image_bytes(b: bytes):
+    try:
+        img = Image.open(tempfile.NamedTemporaryFile(delete=False, suffix=".png"))
+    except Exception:
+        pass
+    # simpler: use PIL from bytes
+    try:
+        img = Image.open(tempfile.NamedTemporaryFile(delete=False))
+    except Exception:
+        pass
+    # safer approach: create Image from bytes
+    from io import BytesIO
+    try:
+        image = Image.open(BytesIO(b)).convert("RGB")
+    except Exception:
+        return ""
+    if TESSERACT_OK:
+        try:
+            txt = pytesseract.image_to_string(image, lang='swe+eng')
+            return txt.strip()
+        except Exception:
+            return ""
+    return ""  # fallback: empty string (we can send image to OpenAI vision if enabled)
+
+def call_openai_chat(prompt, system="Du är StudyBuddy, en hjälpsam pedagogisk AI på svenska.", max_tokens=900, temp=0.2):
+    # Using older ChatCompletion for compatibility; replace with official client as needed.
+    resp = openai.ChatCompletion.create(
+        model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        temperature=temp,
+        max_tokens=max_tokens
+    )
+    return resp['choices'][0]['message']['content'].strip()
+
+@app.route("/api/process", methods=["POST"])
+def process():
+    task = request.form.get("task", "all")
+    level = request.form.get("level", "medium")
+    text = request.form.get("text", "")
+    texts = []
+    if text:
+        texts.append(text)
+
+    # get images
+    files = request.files.getlist("images")
+    for f in files:
+        b = f.read()
+        t = ocr_image_bytes(b)
+        if t and len(t.strip()) > 5:
+            texts.append(f"Text från {f.filename}:\n{t}")
+        else:
+            texts.append(f"(Bild {f.filename} - ingen text extraherad)")
+
+    joined = "\n\n---\n\n".join(texts) if texts else "Ingen text."
+
+    results = {}
+
+    if task in ("notes", "all"):
+        prompt = textwrap.dedent(f"""
+        Skapa en tydlig, strukturerad sammanfattning (ANTECKNINGAR) av följande innehåll.
+        Nivå: {level}
+        Text:
+        {joined}
+        Svara på svenska, använd rubriker och punktlistor.
+        """)
+        results['notes'] = call_openai_chat(prompt)
+
+    if task in ("explain", "all"):
+        prompt = textwrap.dedent(f"""
+        Förklara följande innehåll för en elev. Anpassa tonen efter nivån {level}.
+        Text:
+        {joined}
+        Ge en kort sammanfattning, 3 huvudpunkter och en steg-för-steg förklaring om det är matte.
+        Svara på svenska.
+        """)
+        results['explain'] = call_openai_chat(prompt)
+
+    if task in ("flashcards", "all"):
+        prompt = textwrap.dedent(f"""
+        Skapa 8-12 flashcards (Q: ... \\n A: ...) utifrån texten:
+        {joined}
+        Svara på svenska.
+        """)
+        results['flashcards'] = call_openai_chat(prompt)
+
+    if task in ("quiz", "all"):
+        prompt = textwrap.dedent(f"""
+        Skapa ett quiz med 6 frågor (blandade typer: flervalsfrågor + öppna) baserat på texten:
+        {joined}
+        Ange facit och kort förklaring.
+        Svara på svenska.
+        """)
+        results['quiz'] = call_openai_chat(prompt)
+
+    if task in ("vocab", "all"):
+        prompt = textwrap.dedent(f"""
+        Identifiera viktiga ord och skapa glosor (term => förklaring + exempelmening).
+        Svara på svenska.
+        Text:
+        {joined}
+        """)
+        results['vocab'] = call_openai_chat(prompt)
+
+    return jsonify(results)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)))20:08
+# python/glosor_service.py
+from flask import Flask, request, jsonify
+import os, json, textwrap, openai
+app = Flask(__name__)
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+LANG_MAP = {
+    "de": "tyska",
+    "en": "engelska",
+    "es": "spanska",
+    "fr": "franska",
+    "ar": "arabiska"
+}
+
+def call_openai(prompt):
+    resp = openai.ChatCompletion.create(model=os.getenv("OPENAI_MODEL","gpt-4o-mini"),
+                                        messages=[{"role":"user","content":prompt}],
+                                        temperature=0.2, max_tokens=800)
+    return resp['choices'][0]['message']['content'].strip()
+
+@app.route("/api/glosor", methods=["POST"])
+def glosor():
+    text = request.form.get("text", "")
+    lang = request.form.get("lang", "de")
+    target = LANG_MAP.get(lang, "tyska")
+    prompt = textwrap.dedent(f"""
+    Skapa en lista med upp till 15 glosor från följande text. 
+    Översätt från svenska till {target}. 
+    För varje ord: Term => Översättning => Exempelmening på svenska.
+    Text:
+    {text}
+    Svara på svenska.
+    """)
+    out = call_openai(prompt)
+    return jsonify({"result": out})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5001)))
+# python/chat_service.py
+from flask import Flask, request, jsonify
+import os, openai
+app = Flask(__name__)
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    q = request.form.get("q", "")
+    system = "Du är StudyBuddy — en pedagogisk AI som svarar på svenska och anpassar sig efter elevens nivå."
+    resp = openai.ChatCompletion.create(
+        model=os.getenv("OPENAI_MODEL","gpt-4o-mini"),
+        messages=[{"role":"system","content":system},{"role":"user","content":q}],
+        temperature=0.2, max_tokens=800
+    )
+    ans = resp['choices'][0]['message']['content'].strip()
+    return jsonify({"answer": ans})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5002)))
+ python/game_question_generator.py
+from flask import Flask, request, jsonify
+import os, textwrap, json, openai
+app = Flask(__name__)
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+@app.route("/api/game/generate", methods=["POST"])
+def gen():
+    text = request.form.get("text","")
+    qnum = int(request.form.get("qnum","10"))
+    diff = request.form.get("diff","medium")
+    # Prompt: skapa qnum frågor anpassade för spel (kort fråga, svarsnyckel, dish, reward)
+    prompt = f"""
+    Skapa {qnum} korta frågor baserade på följande text. Dela upp i levels och ge:
+    - question (kort)
+    - answerKeywords (lista korta ord som bekräftar rätt svar)
+    - dish (en enkel order: Kaffe, Hamburgare, Pizza, Tårta)
+    - reward (poäng)
+    Text:
+    {text}
+    Svårighet: {diff}
+    Svara som JSON: {{ "questions": [ {{ "dish": "...", "question": "...", "answerKeywords":[...], "reward": 10 } , ...] }}
+    """
+    resp = openai.ChatCompletion.create(model=os.getenv("OPENAI_MODEL","gpt-4o-mini"),
+                                        messages=[{"role":"user","content":prompt}],
+                                        temperature=0.2, max_tokens=1200)
+    # Förväntar JSON i svaret. Försök parse, annars fallback generering.
+    content = resp['choices'][0]['message']['content']
+    try:
+        # extraheuristic: hitta JSON i svaret
+        import re
+        m = re.search(r'(\{.*\})', content, flags=re.S)
+        if m:
+            parsed = json.loads(m.group(1))
+            return jsonify(parsed)
+    except Exception as e:
+        pass
+    # fallback: skapa enkla questions
+    questions = []
+    dishes = ["Kaffe","Hamburgare","Pizza","Tårta"]
+    for i in range(qnum):
+        questions.append({
+            "dish": dishes[i % len(dishes)],
+            "question": f"Fråga {i+1} om texten: Vad handlar den om? (demo)",
+            "answerKeywords": ["exempel","rätt"],
+            "reward": 10 + (i%3)*5
+        })
+    return jsonify({"questions": questions})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5003)))
+# python/podcast_service.py
+from flask import Flask, request, jsonify
+import os, base64, openai, textwrap
+app = Flask(__name__)
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+@app.route("/api/podcast", methods=["POST"])
+def podcast():
+    text = request.form.get("text", "")
+    voice = request.form.get("voice","alloy")
+    style = request.form.get("style","conversational")
+    # Build prompt for script, then use TTS
+    script_prompt = f"Du är en podd-manusförfattare. Skriv ett kort samtal mellan två personer baserat på texten nedan. Ljudstil: {style}. Text:\n\n{text}"
+    script_resp = openai.ChatCompletion.create(
+        model=os.getenv("OPENAI_MODEL","gpt-4o-mini"),
+        messages=[{"role":"user","content":script_prompt}],
+        temperature=0.6, max_tokens=800
+    )
+    script = script_resp['choices'][0]['message']['content'].strip()
+    # Use OpenAI's TTS if available — here is a placeholder: return script as text and leave TTS to client/server to implement
+    # If you have actual TTS API, call it here and return base64 mp3.
+    # For demo we just return script text so front-end can send to real TTS or use SpeechSynthesis API.
+    return jsonify({"script": script, "audio_b64": None})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5004)))
+// client/app.js - liten helper (inte krävd)
+async function postJson(url, body){
+  const res = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  return res.json();}
+node_modules/
+venv/
+.env
+__pycache__/
+# StudyBuddy
